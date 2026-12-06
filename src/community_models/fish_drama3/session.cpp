@@ -276,7 +276,9 @@ runtime::TaskResult Drama3Session::synthesize(const runtime::TaskRequest & reque
     effective.input_artifacts = request.input_artifacts;
     if (!effective.text_input) throw runtime::InvalidRequestError("Drama 3 requires input text");
     const auto inspect = runtime::find_option(effective.options, {"inspect_prompt"});
-    const bool inspection = !generator_ || (inspect && runtime::parse_bool_option(*inspect, "inspect_prompt"));
+    const auto rows = runtime::find_option(effective.options, {"inspect_prompt_rows"});
+    const bool rows_only = rows && runtime::parse_bool_option(*rows, "inspect_prompt_rows");
+    const bool inspection = !generator_ || rows_only || (inspect && runtime::parse_bool_option(*inspect, "inspect_prompt"));
     std::optional<std::vector<std::string>> explicit_segments;
     if (const auto segments = runtime::find_option(effective.options, {"text_segments"})) {
         explicit_segments = parse_drama3_text_segments(*segments);
@@ -364,15 +366,24 @@ runtime::TaskResult Drama3Session::synthesize(const runtime::TaskRequest & reque
             throw runtime::InvalidRequestError("Drama 3 prompt inspection requires one explicit input unit");
         }
         if (!planning_tokenizer_) planning_tokenizer_ = std::make_unique<Drama3TextTokenizer>(assets_->resources);
-        const auto counted = inspect_drama3_prompt(*assets_, *planning_tokenizer_,
-            effective.text_input->text, references, history);
         runtime::TaskResult result;
-        result.output_artifacts.push_back(runtime::make_text_artifact(runtime::ArtifactKind::Custom,
-            "drama3_prompt", json::stringify(json::Value::make_object({
-                {"prompt_rows", json::Value::make_number(counted.prompt_rows)},
-                {"current_text_rows", json::Value::make_number(counted.current_text_rows)},
-                {"history_turn_rows", json::Value::make_number(counted.history_turn_rows)}})),
-            {{"family", "fish_drama3"}, {"schema", "drama3_prompt_v1"}}));
+        if (rows_only) {
+            const auto prompt = build_drama3_prompt(*assets_, *planning_tokenizer_,
+                effective.text_input->text, references, history);
+            result.output_artifacts.push_back(runtime::make_text_artifact(runtime::ArtifactKind::Custom,
+                "drama3_prompt_rows", json::stringify(json::Value::make_object({
+                    {"prompt_rows", json::Value::make_number(prompt.size())}})),
+                {{"family", "fish_drama3"}, {"schema", "drama3_prompt_rows_v1"}}));
+        } else {
+            const auto counted = inspect_drama3_prompt(*assets_, *planning_tokenizer_,
+                effective.text_input->text, references, history);
+            result.output_artifacts.push_back(runtime::make_text_artifact(runtime::ArtifactKind::Custom,
+                "drama3_prompt", json::stringify(json::Value::make_object({
+                    {"prompt_rows", json::Value::make_number(counted.prompt_rows)},
+                    {"current_text_rows", json::Value::make_number(counted.current_text_rows)},
+                    {"history_turn_rows", json::Value::make_number(counted.history_turn_rows)}})),
+                {{"family", "fish_drama3"}, {"schema", "drama3_prompt_v1"}}));
+        }
         if (const auto device = runtime::parse_i64_option(effective.options, {"inspect_memory_device"})) {
             if (*device < 0 || *device > std::numeric_limits<int>::max())
                 throw runtime::InvalidRequestError("CUDA memory device must be a nonnegative index");
