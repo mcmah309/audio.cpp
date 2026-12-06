@@ -76,6 +76,13 @@ path test asserts it.
 
 ### Versioning
 
+ABI 0.4 exposes `audiocpp_gguf_extents` to locate the tensor-data boundary and
+verify the model family before exporting a planning header. The CPU inspectors
+can open a file ending exactly at that boundary. `audiocpp_planning_revision`
+identifies the shared source implementation across CPU and GPU builds.
+`audiocpp_standalone_cpu_runtime` identifies CPU builds with their ggml
+backend linked into the C library.
+
 `audiocpp_abi_version()` returns `(major << 16) | (minor << 8) | patch`. A
 caller built against a different **major** must not use the library. Check it
 once at load time:

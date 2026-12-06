@@ -15,6 +15,7 @@
 #include "audiocpp.h"
 
 #include <ggml.h>
+#include <gguf.h>
 
 #include "engine/framework/runtime/task_vocabulary.h"
 
@@ -31,6 +32,7 @@
 #include <exception>
 #include <filesystem>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -376,6 +378,40 @@ const char * audiocpp_build_version(void) {
 
 const char * audiocpp_last_error(void) {
     return g_last_error.c_str();
+}
+
+const char * audiocpp_planning_revision(void) {
+    return AUDIOCPP_PLANNING_REVISION;
+}
+
+int audiocpp_standalone_cpu_runtime(void) {
+    return AUDIOCPP_STANDALONE_CPU_RUNTIME;
+}
+
+audiocpp_status audiocpp_gguf_extents(const char * path, const char * family,
+                                      uint64_t * header_bytes, uint64_t * model_bytes) {
+    return guard([&]() {
+        if (!path || !family || !header_bytes || !model_bytes)
+            throw std::invalid_argument("GGUF inspection requires a path, model family and both extents");
+        std::unique_ptr<gguf_context, decltype(&gguf_free)> gguf(
+            gguf_init_from_file(path, {true, nullptr}), gguf_free);
+        if (!gguf) throw std::runtime_error("Invalid GGUF header");
+        const auto family_key = gguf_find_key(gguf.get(), "audiocpp.model_spec.family");
+        if (family_key < 0 || gguf_get_kv_type(gguf.get(), family_key) != GGUF_TYPE_STRING ||
+            std::string_view(gguf_get_val_str(gguf.get(), family_key)) != family)
+            throw std::runtime_error("GGUF does not embed the requested model family");
+        const auto count = gguf_get_n_tensors(gguf.get());
+        if (count <= 0) throw std::runtime_error("GGUF has no tensor descriptors");
+        const uint64_t header = gguf_get_data_offset(gguf.get());
+        const uint64_t offset = gguf_get_tensor_offset(gguf.get(), count - 1);
+        const uint64_t size = gguf_get_tensor_size(gguf.get(), count - 1);
+        const auto limit = std::numeric_limits<uint64_t>::max();
+        if (header > limit - offset || header + offset > limit - size)
+            throw std::runtime_error("GGUF tensor extents overflow");
+        *header_bytes = header;
+        *model_bytes = header + offset + size;
+        return AUDIOCPP_OK;
+    }, AUDIOCPP_ERR_LOAD_FAILED);
 }
 
 const char * audiocpp_status_string(audiocpp_status status) {

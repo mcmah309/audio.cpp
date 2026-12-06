@@ -51,7 +51,7 @@ extern "C" {
 /* ------------------------------------------------------------------ */
 
 #define AUDIOCPP_ABI_VERSION_MAJOR 0
-#define AUDIOCPP_ABI_VERSION_MINOR 3
+#define AUDIOCPP_ABI_VERSION_MINOR 4
 #define AUDIOCPP_ABI_VERSION_PATCH 0
 
 /* Packed as (major << 16) | (minor << 8) | patch. A caller built against a
@@ -63,6 +63,13 @@ AUDIOCPP_API uint32_t audiocpp_abi_version(void);
 
 /* audio.cpp's own build version, e.g. "0.2.1". Borrowed, static lifetime. */
 AUDIOCPP_API const char * audiocpp_build_version(void);
+
+/* Identifies the native tokenizer, GGUF reader and model sizing sources across
+ * CPU/GPU builds. The returned SHA-256 string has static lifetime. */
+AUDIOCPP_API const char * audiocpp_planning_revision(void);
+
+/* Nonzero for a CPU-only library with its ggml CPU backend linked in. */
+AUDIOCPP_API int audiocpp_standalone_cpu_runtime(void);
 
 /* ------------------------------------------------------------------ */
 /* Status and errors                                                   */
@@ -86,6 +93,12 @@ AUDIOCPP_API const char * audiocpp_last_error(void);
 
 /* Human-readable name for a status code. Borrowed, static lifetime. */
 AUDIOCPP_API const char * audiocpp_status_string(audiocpp_status status);
+
+/* Inspect a single GGUF containing the specified embedded model family without
+ * reading its weights. header_bytes is the metadata-only planning file extent.
+ * model_bytes is the minimum extent containing every declared tensor. */
+AUDIOCPP_API audiocpp_status audiocpp_gguf_extents(const char * path, const char * family,
+                                                    uint64_t * header_bytes, uint64_t * model_bytes);
 
 /* ------------------------------------------------------------------ */
 /* Logging                                                             */

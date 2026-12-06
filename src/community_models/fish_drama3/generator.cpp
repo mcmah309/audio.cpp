@@ -244,6 +244,8 @@ Drama3Generation Drama3Generator::generate(const std::string & text, const std::
     const auto prepared = build_drama3_generation_prompt(*assets_, tokenizer_, text, references,
         history, generated_history, cache_steps_, sampling.max_frames, sampling.require_recent_history);
     const auto & prompt = prepared.frames;
+    if (sampling.expected_prompt_rows && *sampling.expected_prompt_rows != static_cast<int64_t>(prompt.size()))
+        throw runtime::InvalidRequestError("Drama 3 input prompt rows differ from the admitted passage");
     const auto max_frames = prepared.generation_budget;
     debug::trace_log_scalar("drama3.prompt_rows", prompt.size());
     debug::trace_log_scalar("drama3.generation_budget", max_frames);

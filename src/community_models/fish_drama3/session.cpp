@@ -288,6 +288,7 @@ runtime::TaskResult Drama3Session::synthesize(const runtime::TaskRequest & reque
         sampling.top_p = runtime::parse_finite_float_option(effective.options, {"top_p"}).value_or(0.9F);
         sampling.top_k = runtime::parse_int_option(effective.options, {"top_k"}).value_or(4097);
         sampling.max_frames = runtime::parse_positive_i64_option(effective.options, {"max_tokens", "max_new_tokens"}, 1024);
+        sampling.expected_prompt_rows = runtime::parse_i64_option(effective.options, {"expected_prompt_rows"});
         if (const auto require_recent = runtime::find_option(effective.options, {"require_recent_history"})) {
             sampling.require_recent_history = runtime::parse_bool_option(*require_recent, "require_recent_history");
         }

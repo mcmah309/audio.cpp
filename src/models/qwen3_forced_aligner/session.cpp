@@ -3,6 +3,8 @@
 #include "engine/framework/audio/chunking.h"
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/runtime/options.h"
+#include "engine/framework/runtime/errors.h"
+#include "engine/models/qwen3_forced_aligner/planning.h"
 
 #include <chrono>
 #include <cstddef>
@@ -218,6 +220,17 @@ runtime::TaskResult Qwen3ForcedAlignerSession::run_single(const runtime::TaskReq
     const auto prompt_start = Clock::now();
     const auto align_prompt = processor_.build_prompt(request.text_input->text, request.text_input->language, features.encoder_tokens);
     const auto prompt_end = Clock::now();
+    const auto encoder_limit = runtime::parse_i64_option(request.options, {"maximum_encoder_workspace_bytes"});
+    const auto classification_limit = runtime::parse_i64_option(request.options, {"maximum_classification_workspace_bytes"});
+    if (encoder_limit || classification_limit) {
+        if (!encoder_limit || !classification_limit || *encoder_limit < 0 || *classification_limit < 0)
+            throw runtime::InvalidRequestError("Alignment requires both nonnegative workspace limits");
+        const auto bounds = alignment_workspace(assets_->config, features.frames, features.encoder_tokens,
+            align_prompt.prompt.input_ids.size());
+        if (bounds.encoder_bytes > static_cast<uint64_t>(*encoder_limit) ||
+            bounds.classification_bytes > static_cast<uint64_t>(*classification_limit))
+            throw runtime::InvalidRequestError("Alignment dimensions exceed the admitted passage workspace");
+    }
     const auto encoder_start = Clock::now();
     const auto audio_embeddings = audio_encoder_.encode(features);
     const auto encoder_end = Clock::now();

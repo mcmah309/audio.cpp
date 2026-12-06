@@ -38,6 +38,7 @@ audiocpp_cli --task align --family qwen3_forced_aligner --model models/Qwen3-For
 | Option | Values | Default | Meaning |
 |---|---|---:|---|
 | `clamp_timestamps_to_audio` | bool | `false` | Opt-in guard for word timestamps: keep repaired spans inside the local audio input. Default preserves existing timestamp repair behavior. |
+| `maximum_encoder_workspace_bytes`, `maximum_classification_workspace_bytes` | int | Unset | Supply both ceilings to check the actual feature dimensions and transcript rows against CPU admission before either GPU graph runs. |
 
 ## Inspect memory before inference loading
 

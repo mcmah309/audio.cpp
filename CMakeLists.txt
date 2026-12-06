@@ -3246,6 +3246,26 @@ endif()
 # ---------------------------------------------------------------------------
 if (AUDIOCPP_BUILD_C_API)
     add_library(audiocpp SHARED src/capi/audiocpp.cpp)
+    # Planning uses these model implementations and their common tokenizer,
+    # GGUF and graph-sizing code in both CPU and GPU builds. Identify sources
+    # rather than output binaries, whose backends and host architecture differ.
+    file(GLOB_RECURSE planning_sources RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" CONFIGURE_DEPENDS
+        include/* src/framework/* src/capi/* src/community_models/fish_drama3/*
+        src/models/qwen3_asr/* src/models/qwen3_forced_aligner/*
+        external/ggml/src/* external/ggml/include/* external/utf8proc/*
+        external/llama_tokenizer/* external/sentencepiece/src/*)
+    list(APPEND planning_sources CMakeLists.txt)
+    set(planning_digests "")
+    foreach(source IN LISTS planning_sources)
+        file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/${source}" digest)
+        string(APPEND planning_digests "${source} ${digest}\n")
+    endforeach()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${planning_sources})
+    string(SHA256 planning_revision "${planning_digests}")
+    set(standalone_cpu_runtime 0)
+    if(AUDIOCPP_BUILD_BACKENDS STREQUAL "cpu" AND NOT BUILD_SHARED_LIBS AND NOT GGML_BACKEND_DL)
+        set(standalone_cpu_runtime 1)
+    endif()
     target_link_libraries(audiocpp PRIVATE engine_runtime ggml)
     target_include_directories(audiocpp PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -3254,6 +3274,8 @@ if (AUDIOCPP_BUILD_C_API)
         PRIVATE
             AUDIOCPP_BUILD_DLL
             AUDIOCPP_VERSION_STRING="${AUDIOCPP_VERSION}"
+            AUDIOCPP_PLANNING_REVISION="${planning_revision}"
+            AUDIOCPP_STANDALONE_CPU_RUNTIME=${standalone_cpu_runtime}
         # Anything linking this gets __declspec(dllimport) on Windows without
         # having to know to ask for it. No effect elsewhere.
         INTERFACE

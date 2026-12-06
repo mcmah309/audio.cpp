@@ -121,44 +121,17 @@ public:
             throw runtime::CapacityError("Alignment audio bound exceeds five minutes");
         // Execution returns no timestamps before constructing either graph for
         // transcripts without alignable words. Only the model stays resident.
-        uint64_t rows = 0;
-        uint64_t encoder_workspace = 0;
-        uint64_t classification_workspace = 0;
-        if (has_words) {
-            const auto chunk = multiply(2, dimension(encoder.n_window));
-            const auto padded = multiply(add(frames, chunk - 1) / chunk, chunk);
-            if (tokens > encoder.max_source_positions)
-                throw runtime::CapacityError("Alignment audio bound exceeds encoder positions");
-            rows = required_rows;
-            if (rows > dimension(decoder.max_position_embeddings))
-                throw runtime::CapacityError("Alignment prompt bound exceeds decoder positions");
-            // Live-tensor envelopes, not allocator traces: padded convolution and
-            // im2col/cast/activation buffers; transformer residual/QKV/MLP copies;
-            // F32 attention scores, softmax and masks; output projections/logits.
-            // Encoder and classification graphs remain resident together, but graph
-            // replacement releases the old graph before constructing its successor.
-            const auto conv = multiply(padded, add(multiply(8, multiply(dimension(encoder.num_mel_bins),
-                dimension(encoder.downsample_hidden_size))), multiply(8, dimension(encoder.num_mel_bins))));
-            const auto encoder_row = add(add(multiply(12, dimension(encoder.d_model)),
-                multiply(8, dimension(encoder.encoder_ffn_dim))), multiply(4, dimension(encoder.output_dim)));
-            encoder_workspace = add(conv, add(multiply(4, multiply(tokens, encoder_row)),
-                multiply(8, multiply(multiply(tokens, tokens), add(dimension(encoder.encoder_attention_heads), 1)))));
-            const auto query = multiply(dimension(decoder.num_attention_heads), dimension(decoder.head_dim));
-            const auto kv = multiply(dimension(decoder.num_key_value_heads), dimension(decoder.head_dim));
-            const auto decoder_row = add(add(add(multiply(12, dimension(decoder.hidden_size)), multiply(8, query)),
-                add(multiply(8, kv), multiply(8, dimension(decoder.intermediate_size)))), dimension(decoder.output_size));
-            classification_workspace = add(multiply(4, multiply(rows, decoder_row)),
-                multiply(8, multiply(multiply(rows, rows), add(dimension(decoder.num_attention_heads), 1))));
-        }
+        const auto rows = has_words ? required_rows : 0;
+        const auto bounds = has_words ? alignment_workspace(config, frames, tokens, rows) : AlignmentWorkspace{};
         const auto weights = weight_bytes(*assets_);
-        const auto workspace = add(encoder_workspace, classification_workspace);
+        const auto workspace = add(bounds.encoder_bytes, bounds.classification_bytes);
         const auto profile = json::Value::make_object({
             {"maximum_audio_samples", json::Value::make_number(samples)},
             {"sample_rate", json::Value::make_number(rate)},
             {"prompt_rows", json::Value::make_number(rows)},
             {"weight_storage_bytes", json::Value::make_number(weights)},
-            {"encoder_workspace_bytes", json::Value::make_number(encoder_workspace)},
-            {"classification_workspace_bytes", json::Value::make_number(classification_workspace)},
+            {"encoder_workspace_bytes", json::Value::make_number(bounds.encoder_bytes)},
+            {"classification_workspace_bytes", json::Value::make_number(bounds.classification_bytes)},
             {"total_bytes", json::Value::make_number(add(weights, workspace))}});
         runtime::TaskResult result;
         result.output_artifacts.push_back(runtime::make_text_artifact(runtime::ArtifactKind::Custom,
@@ -172,6 +145,36 @@ private:
 };
 
 }  // namespace
+
+AlignmentWorkspace alignment_workspace(const qwen3_asr::Qwen3ASRConfig & config,
+    uint64_t frames, uint64_t tokens, uint64_t rows) {
+    const auto & encoder = config.audio_encoder;
+    const auto & decoder = config.text_decoder;
+    const auto chunk = multiply(2, dimension(encoder.n_window));
+    const auto padded = multiply(add(frames, chunk - 1) / chunk, chunk);
+    if (tokens > encoder.max_source_positions)
+        throw runtime::CapacityError("Alignment audio bound exceeds encoder positions");
+    if (rows > dimension(decoder.max_position_embeddings))
+        throw runtime::CapacityError("Alignment prompt bound exceeds decoder positions");
+    // Live-tensor envelopes, not allocator traces: padded convolution and
+    // im2col/cast/activation buffers; transformer residual/QKV/MLP copies;
+    // F32 attention scores, softmax and masks; output projections/logits.
+    // Encoder and classification graphs remain resident together, but graph
+    // replacement releases the old graph before constructing its successor.
+    const auto conv = multiply(padded, add(multiply(8, multiply(dimension(encoder.num_mel_bins),
+        dimension(encoder.downsample_hidden_size))), multiply(8, dimension(encoder.num_mel_bins))));
+    const auto encoder_row = add(add(multiply(12, dimension(encoder.d_model)),
+        multiply(8, dimension(encoder.encoder_ffn_dim))), multiply(4, dimension(encoder.output_dim)));
+    const auto encoder_bytes = add(conv, add(multiply(4, multiply(tokens, encoder_row)),
+        multiply(8, multiply(multiply(tokens, tokens), add(dimension(encoder.encoder_attention_heads), 1)))));
+    const auto query = multiply(dimension(decoder.num_attention_heads), dimension(decoder.head_dim));
+    const auto kv = multiply(dimension(decoder.num_key_value_heads), dimension(decoder.head_dim));
+    const auto decoder_row = add(add(add(multiply(12, dimension(decoder.hidden_size)), multiply(8, query)),
+        add(multiply(8, kv), multiply(8, dimension(decoder.intermediate_size)))), dimension(decoder.output_size));
+    const auto classification_bytes = add(multiply(4, multiply(rows, decoder_row)),
+        multiply(8, multiply(multiply(rows, rows), add(dimension(decoder.num_attention_heads), 1))));
+    return {encoder_bytes, classification_bytes};
+}
 
 std::unique_ptr<runtime::IVoiceTaskSession> make_planning_session(
     const runtime::SessionOptions & options,

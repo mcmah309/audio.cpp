@@ -256,6 +256,7 @@ checkpoint or session setting, or leaves the optional value unset as described.
 | `previous_takes` | `string` | Model/session default | Continuation/edit history as a JSON array of {text, vq_codes or audio_path}; a string generates that earlier take first. |
 | `previous_takes_file` | `string` | Model/session default | JSON history file containing a take object or an ordered array of earlier takes. Avoids the Windows command-line length limit for VQ grids. |
 | `max_tokens` | `int` | `1024` | Maximum generated acoustic frames per text chunk (about 21.5 frames/second). Declared range: minimum 1. |
+| `expected_prompt_rows` | `int` | Unset | When supplied, the completed prompt must have exactly this many rows before GPU prefill starts. |
 | `text_chunk_size` | `int` | `128` | Maximum characters per long-form chunk. Declared range: minimum 1. |
 | `text_segments` | `string` | Unset | Ordered nonempty text units as a JSON string array. Bypasses framework splitting and preserves exact text. |
 | `require_recent_history` | `bool` | `false` | Fail if the latest automatically generated take cannot fit beside the reserved generation budget. |

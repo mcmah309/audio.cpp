@@ -15,6 +15,7 @@ struct Drama3Sampling {
     int64_t max_frames = 1024;
     uint32_t seed = 0;
     bool require_recent_history = false;
+    std::optional<int64_t> expected_prompt_rows;
 };
 
 struct Drama3Generation {
