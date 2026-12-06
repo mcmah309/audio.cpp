@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <vector>
 
 namespace engine::models::qwen3_forced_aligner {
 namespace {
@@ -71,6 +72,17 @@ public:
         require_prepared("Qwen3 alignment inspection");
         if (!request.text_input || request.text_input->text.empty() || request.text_input->language.empty())
             throw runtime::InvalidRequestError("Alignment inspection requires text and language");
+        if (const auto option = runtime::find_option(request.options, {"inspect_words"});
+            option && runtime::parse_bool_option(*option, "inspect_words")) {
+            std::vector<json::Value> words;
+            for (auto & word : tokenize_alignable_words(request.text_input->text, request.text_input->language)) {
+                words.push_back(json::Value::make_string(std::move(word)));
+            }
+            runtime::TaskResult result;
+            result.output_artifacts.push_back(runtime::make_text_artifact(runtime::ArtifactKind::Custom,
+                "qwen3_alignment_words", json::stringify(json::Value::make_array(std::move(words))), {{"family", family()}}));
+            return result;
+        }
         const auto samples = runtime::parse_i64_option(request.options, {"inspect_audio_samples"}).value_or(0);
         const auto rate = runtime::parse_i64_option(request.options, {"inspect_sample_rate"}).value_or(0);
         if (samples <= 0 || rate <= 0 || rate > std::numeric_limits<int>::max())
