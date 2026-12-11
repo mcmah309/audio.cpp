@@ -1,6 +1,7 @@
 #include "engine/models/supertonic/session.h"
 
 #include "engine/framework/debug/profiler.h"
+#include "engine/framework/io/json.h"
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/runtime/spec_backed_model.h"
 #include "engine/framework/text/chunking.h"
@@ -15,6 +16,8 @@
 
 namespace engine::models::supertonic {
 namespace {
+
+namespace json = engine::io::json;
 
 std::shared_ptr<const SupertonicAssets> require_assets(std::shared_ptr<const SupertonicAssets> assets) {
     if (assets == nullptr) {
@@ -39,7 +42,9 @@ void validate_session_options(const runtime::SessionOptions & options) {
         (void)value;
         if (key.rfind("supertonic.", 0) == 0) {
             if (key == "supertonic.weight_type" ||
-                key == "supertonic.style_cache_slots") {
+                key == "supertonic.style_cache_slots" ||
+                key == "supertonic.passage_mode" ||
+                key == "supertonic.duration_only") {
                 continue;
             }
             throw std::runtime_error("unknown Supertonic session option: " + key);
@@ -60,6 +65,34 @@ std::size_t resolve_style_cache_slots(const runtime::SessionOptions & options) {
         throw std::runtime_error("supertonic.style_cache_slots is too large");
     }
     return static_cast<std::size_t>(slots);
+}
+
+bool session_flag(const runtime::SessionOptions & options, const char * key) {
+    const auto it = options.options.find(key);
+    return it != options.options.end() && runtime::parse_bool_option(it->second, key);
+}
+
+runtime::VoiceArtifact json_artifact(std::string id, json::Value::Object fields) {
+    return runtime::make_text_artifact(
+        runtime::ArtifactKind::Custom, std::move(id), json::stringify(json::Value::make_object(std::move(fields))));
+}
+
+runtime::VoiceArtifact cuda_memory_artifact(int64_t device) {
+    if (device < 0 || device > std::numeric_limits<int>::max()) {
+        throw std::invalid_argument("Supertonic CUDA memory device must be a nonnegative index");
+    }
+    core::BackendConfig config;
+    config.type = core::BackendType::Cuda;
+    config.device = static_cast<int>(device);
+    const auto memory = core::query_backend_memory(config);
+    if (!memory.available) {
+        throw std::runtime_error("Supertonic cannot query memory for the selected CUDA device");
+    }
+    return json_artifact("supertonic_memory", {
+        {"device", json::Value::make_number(device)},
+        {"total_bytes", json::Value::make_number(memory.total_bytes)},
+        {"free_bytes", json::Value::make_number(memory.free_bytes)},
+    });
 }
 
 }  // namespace
@@ -84,7 +117,17 @@ SupertonicSession::SupertonicSession(
     }
     style_cache_slots_ = resolve_style_cache_slots(options);
     validate_session_options(options);
-    runtime_ = std::make_unique<SupertonicRuntime>(assets_, options.backend, weight_storage_type_, style_cache_slots_);
+    duration_only_ = session_flag(options, "supertonic.duration_only");
+    passage_mode_ = duration_only_ || session_flag(options, "supertonic.passage_mode");
+    if (passage_mode_ && task_.mode != runtime::RunMode::Offline) {
+        throw std::invalid_argument("Supertonic bounded passages require an offline session");
+    }
+    if (passage_mode_ && assets_->config.sample_rate != 44100) {
+        throw std::invalid_argument("Supertonic bounded passages require 44100 Hz model audio");
+    }
+    const auto mode = duration_only_ ? SupertonicRuntimeMode::DurationOnly
+        : passage_mode_ ? SupertonicRuntimeMode::BoundedPassage : SupertonicRuntimeMode::Standard;
+    runtime_ = std::make_unique<SupertonicRuntime>(assets_, options.backend, weight_storage_type_, style_cache_slots_, mode);
 }
 
 SupertonicSession::~SupertonicSession() = default;
@@ -111,8 +154,28 @@ runtime::TaskResult SupertonicSession::run(const runtime::TaskRequest & request)
     if (task_.mode != runtime::RunMode::Offline) {
         throw std::runtime_error("Supertonic run requires an offline session");
     }
-    const auto chunk_requests = build_chunk_requests(request);
     runtime::TaskResult result;
+    if (passage_mode_) {
+        if (const auto device = runtime::parse_i64_option(request.options, {"inspect_memory_device"})) {
+            result.output_artifacts.push_back(cuda_memory_artifact(*device));
+            return result;
+        }
+        validate_request(request);
+        const auto max_samples = runtime::parse_i64_option(request.options, {"max_samples"});
+        const auto prompt_tokens = runtime::parse_i64_option(request.options, {"expected_prompt_tokens"});
+        if ((max_samples && (*max_samples <= 0 || duration_only_)) || (prompt_tokens && *prompt_tokens <= 0)) {
+            throw std::invalid_argument("Supertonic passage has invalid sample or token admission limits");
+        }
+        auto passage = runtime_->run_passage(
+            request.text_input->text, generation_options_from_request(request), tokenizer_, max_samples, prompt_tokens);
+        result.output_artifacts.push_back(json_artifact("supertonic_passage", {
+            {"prompt_tokens", json::Value::make_number(passage.prompt_tokens)},
+            {"samples", json::Value::make_number(passage.samples)},
+        }));
+        result.audio_output = std::move(passage.audio);
+        return result;
+    }
+    const auto chunk_requests = build_chunk_requests(request);
     runtime::AudioBuffer merged_audio;
     for (const auto & chunk_request : chunk_requests) {
         runtime::append_audio_buffer(merged_audio, synthesize_chunk(chunk_request));

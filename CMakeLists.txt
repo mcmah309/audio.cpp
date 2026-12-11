@@ -2409,6 +2409,8 @@ audiocpp_add_model(supertonic
         engine/models/supertonic/loader.h
     LOADERS
         engine::models::supertonic::make_supertonic_loader
+    OBJECT_LIBRARIES
+        utf8proc_vendor
 )
 
 audiocpp_add_model(citrinet_asr
@@ -3251,7 +3253,8 @@ if (AUDIOCPP_BUILD_C_API)
     # rather than output binaries, whose backends and host architecture differ.
     file(GLOB_RECURSE planning_sources RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" CONFIGURE_DEPENDS
         include/* src/framework/* src/capi/* src/community_models/fish_drama3/*
-        src/models/qwen3_asr/* src/models/qwen3_forced_aligner/*
+        src/models/qwen3_asr/* src/models/qwen3_forced_aligner/* src/models/supertonic/*
+        model_specs/supertonic.json
         external/ggml/src/* external/ggml/include/* external/utf8proc/*
         external/llama_tokenizer/* external/sentencepiece/src/*)
     list(APPEND planning_sources CMakeLists.txt)

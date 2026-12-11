@@ -2,6 +2,8 @@
 
 #include "engine/framework/text/unicode_normalization.h"
 
+#include "utf8proc.h"
+
 #include <algorithm>
 #include <cctype>
 #include <regex>
@@ -11,6 +13,35 @@
 
 namespace engine::models::supertonic {
 namespace {
+
+bool is_reference_emoji(utf8proc_int32_t codepoint) {
+    // Match the pictograph ranges in Supertone's Supertonic 3 ONNX helper.
+    return (codepoint >= 0x1F1E6 && codepoint <= 0x1F1FF) ||
+        (codepoint >= 0x1F300 && codepoint <= 0x1F64F) ||
+        (codepoint >= 0x1F680 && codepoint <= 0x1FA6F) ||
+        (codepoint >= 0x1FA70 && codepoint <= 0x1FAFF) ||
+        (codepoint >= 0x2600 && codepoint <= 0x26FF) ||
+        (codepoint >= 0x2700 && codepoint <= 0x27BF);
+}
+
+std::string without_reference_emoji(const std::string & text) {
+    std::string filtered;
+    filtered.reserve(text.size());
+    for (size_t offset = 0; offset < text.size();) {
+        utf8proc_int32_t codepoint = 0;
+        const auto width = utf8proc_iterate(
+            reinterpret_cast<const utf8proc_uint8_t *>(text.data() + offset),
+            static_cast<utf8proc_ssize_t>(text.size() - offset), &codepoint);
+        if (width <= 0) {
+            throw std::invalid_argument("Supertonic passage contains invalid UTF-8");
+        }
+        if (!is_reference_emoji(codepoint)) {
+            filtered.append(text, offset, static_cast<size_t>(width));
+        }
+        offset += static_cast<size_t>(width);
+    }
+    return filtered;
+}
 
 const std::unordered_set<std::string> kLanguages = {
     "en", "ko", "ja", "ar", "bg", "cs", "da", "de", "el", "es", "et", "fi", "fr", "hi", "hr", "hu",
@@ -83,8 +114,9 @@ bool ends_with_reference_punctuation(const std::string & text) {
 SupertonicTextTokenizer::SupertonicTextTokenizer(std::shared_ptr<const SupertonicAssets> assets)
     : assets_(require_assets(std::move(assets))) {}
 
-SupertonicTextInputs SupertonicTextTokenizer::encode(const std::string & text, const std::string & language) const {
-    const auto processed = preprocess(text, language);
+SupertonicTextInputs SupertonicTextTokenizer::encode(
+    const std::string & text, const std::string & language, bool omit_emoji) const {
+    const auto processed = omit_emoji ? preprocess(without_reference_emoji(text), language) : preprocess(text, language);
     const auto codepoints = engine::text::normalize_nfkd_codepoints(utf8_to_codepoints(processed));
     SupertonicTextInputs out;
     out.length = static_cast<int64_t>(codepoints.size());
@@ -93,7 +125,11 @@ SupertonicTextInputs SupertonicTextTokenizer::encode(const std::string & text, c
     for (const uint32_t codepoint : codepoints) {
         const auto it = assets_->unicode_indexer.find(codepoint);
         if (it == assets_->unicode_indexer.end()) {
-            throw std::runtime_error("Supertonic unicode indexer has no entry for codepoint " + std::to_string(codepoint));
+            const auto message = "Supertonic unicode indexer has no entry for codepoint " + std::to_string(codepoint);
+            if (omit_emoji) {
+                throw std::invalid_argument(message);
+            }
+            throw std::runtime_error(message);
         }
         out.ids.push_back(it->second);
     }

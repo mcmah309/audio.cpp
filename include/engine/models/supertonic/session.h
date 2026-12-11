@@ -60,6 +60,8 @@ private:
     assets::TensorStorageType weight_storage_type_ = assets::TensorStorageType::Native;
     std::size_t style_cache_slots_ = 4;
     std::unique_ptr<SupertonicRuntime> runtime_;
+    bool passage_mode_ = false;
+    bool duration_only_ = false;
     std::vector<runtime::TaskRequest> stream_chunk_requests_;
     runtime::AudioBuffer stream_merged_audio_;
     std::size_t stream_chunk_index_ = 0;

@@ -19,7 +19,7 @@ class SupertonicTextTokenizer {
 public:
     explicit SupertonicTextTokenizer(std::shared_ptr<const SupertonicAssets> assets);
 
-    SupertonicTextInputs encode(const std::string & text, const std::string & language) const;
+    SupertonicTextInputs encode(const std::string & text, const std::string & language, bool omit_emoji = false) const;
 
 private:
     std::string preprocess(const std::string & text, const std::string & language) const;

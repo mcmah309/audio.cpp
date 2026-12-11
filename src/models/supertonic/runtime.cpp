@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -58,9 +59,10 @@ struct SupertonicLatentTensor {
     std::vector<float> f32;
 };
 
-struct SupertonicChunkOutput {
-    runtime::AudioBuffer audio;
-    float duration_seconds = 0.0F;
+struct SupertonicChunkInput {
+    std::vector<int32_t> ids;
+    std::vector<float> mask;
+    int64_t length;
 };
 
 constexpr size_t kSupertonicDurationArenaBytes = 256ull * 1024ull * 1024ull;
@@ -71,6 +73,9 @@ constexpr size_t kSupertonicIoArenaBytes = 64ull * 1024ull * 1024ull;
 constexpr int kSupertonicVectorStepsPerGraph = 1;
 constexpr size_t kSupertonicSmallGraphCacheSlots = 4;
 constexpr size_t kSupertonicLargeGraphCacheSlots = 2;
+constexpr size_t kBoundedPassageTextBytes = 16 * 1024;
+constexpr int64_t kBoundedPassagePromptTokens = 2048;
+constexpr int64_t kBoundedPassageSeconds = 30;
 
 std::vector<int64_t> shape_to_vector(const core::TensorShape & shape) {
     std::vector<int64_t> out;
@@ -328,7 +333,9 @@ std::shared_ptr<const SupertonicBackendWeights> load_backend_weights(
     const std::shared_ptr<const SupertonicAssets> & assets,
     ggml_backend_t backend,
     core::BackendType backend_type,
-    assets::TensorStorageType weight_storage_type) {
+    assets::TensorStorageType weight_storage_type,
+    bool include_duration_weights,
+    bool include_synthesis_weights) {
     auto weights = std::make_shared<SupertonicBackendWeights>();
     weights->store = std::make_shared<core::BackendWeightStore>(
         backend,
@@ -339,6 +346,11 @@ std::shared_ptr<const SupertonicBackendWeights> load_backend_weights(
     weights->tensors.reserve(tensors.size());
     for (const auto & metadata : tensors) {
         const auto & name = metadata.name;
+        const bool duration_weight = name.rfind("duration_predictor.", 0) == 0;
+        if ((duration_weight && !include_duration_weights) ||
+            (!duration_weight && !include_synthesis_weights)) {
+            continue;
+        }
         const ggml_type source_type = assets::ggml_type_for_tensor_dtype(metadata.dtype);
         if (source_type != GGML_TYPE_I64) {
             const auto tensor_storage_type = storage_type_for_weight(name, weight_storage_type);
@@ -361,7 +373,6 @@ std::shared_ptr<const SupertonicBackendWeights> load_backend_weights(
         }
     }
     weights->store->upload();
-    assets->weights->release_storage();
     return weights;
 }
 
@@ -618,7 +629,7 @@ public:
 private:
     struct CachedGraph {
         ~CachedGraph() {
-            core::release_backend_graph_resources(backend, graph);
+            core::release_backend_graph_resources(backend, graph, true);
             if (gallocr != nullptr) {
                 ggml_gallocr_free(gallocr);
             }
@@ -1684,7 +1695,7 @@ public:
 private:
     struct CachedGraph {
         ~CachedGraph() {
-            core::release_backend_graph_resources(backend, graph);
+            core::release_backend_graph_resources(backend, graph, true);
             if (gallocr != nullptr) {
                 ggml_gallocr_free(gallocr);
             }
@@ -1855,7 +1866,7 @@ public:
 private:
     struct CachedGraph {
         ~CachedGraph() {
-            core::release_backend_graph_resources(backend, graph);
+            core::release_backend_graph_resources(backend, graph, true);
             if (gallocr != nullptr) {
                 ggml_gallocr_free(gallocr);
             }
@@ -2056,7 +2067,7 @@ public:
 private:
     struct CachedGraph {
         ~CachedGraph() {
-            core::release_backend_graph_resources(backend, graph);
+            core::release_backend_graph_resources(backend, graph, true);
             if (gallocr != nullptr) {
                 ggml_gallocr_free(gallocr);
             }
@@ -2294,52 +2305,70 @@ std::vector<float> random_normal(size_t count, NumpyMt19937Normal & rng) {
     return values;
 }
 
-SupertonicChunkOutput synthesize_supertonic_chunk(
-    const std::shared_ptr<const SupertonicAssets> & assets,
+SupertonicChunkInput encode_chunk(
+    const SupertonicTextTokenizer & tokenizer,
+    const std::string & text,
+    const std::string & language,
+    bool bounded) {
+    if (bounded && text.size() > kBoundedPassageTextBytes) {
+        throw std::invalid_argument("Supertonic passage exceeds the UTF-8 input limit");
+    }
+    const auto start = std::chrono::steady_clock::now();
+    auto text_inputs = tokenizer.encode(text, language, bounded);
+    if (bounded && (text_inputs.length <= 0 || text_inputs.length > kBoundedPassagePromptTokens)) {
+        throw std::invalid_argument("Supertonic passage exceeds the normalized token limit");
+    }
+    engine::debug::trace_log_scalar("supertonic.chunk.text_chars", static_cast<int64_t>(text.size()));
+    engine::debug::trace_log_scalar("supertonic.chunk.text_tokens", text_inputs.length);
+    engine::debug::timing_log_scalar("supertonic.chunk.encode_ms", engine::debug::elapsed_ms(start));
+
+    std::vector<int32_t> ids(text_inputs.ids.begin(), text_inputs.ids.end());
+    return {std::move(ids), std::move(text_inputs.mask), text_inputs.length};
+}
+
+size_t predict_chunk_samples(
     SupertonicDurationPredictorRuntime & duration_model,
+    const SupertonicChunkInput & input,
+    const std::vector<float> & style,
+    const std::vector<int64_t> & style_shape,
+    float speaking_rate,
+    int sample_rate) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto duration = duration_model.run(input.ids, input.mask, input.length, style, style_shape);
+    engine::debug::timing_log_scalar("supertonic.chunk.duration_predictor_ms", engine::debug::elapsed_ms(start));
+    if (duration.values.empty()) {
+        throw std::runtime_error("Supertonic duration predictor returned no duration");
+    }
+    const float seconds = duration.values[0] / speaking_rate;
+    const float samples = seconds * static_cast<float>(sample_rate);
+    if (!(samples >= 1.0F && samples < static_cast<float>(std::numeric_limits<int64_t>::max()))) {
+        throw std::runtime_error("Supertonic duration predictor returned invalid PCM length");
+    }
+    engine::debug::trace_log_scalar("supertonic.chunk.duration_raw_seconds", duration.values[0]);
+    engine::debug::trace_log_scalar("supertonic.chunk.duration_seconds", seconds);
+    return static_cast<size_t>(samples);
+}
+
+runtime::AudioBuffer synthesize_supertonic_chunk(
+    const SupertonicConfig & config,
     SupertonicTextEncoderRuntime & text_model,
     SupertonicVectorEstimatorRuntime & vector_model,
     SupertonicVocoderRuntime & vocoder_model,
-    const SupertonicTextTokenizer & tokenizer,
-    const std::string & text,
+    const SupertonicChunkInput & input,
     const SupertonicGenerationOptions & options,
-    const std::vector<float> & style_ttl,
-    const std::vector<int64_t> & style_ttl_shape,
-    const std::vector<float> & style_dp,
-    const std::vector<int64_t> & style_dp_shape,
-    NumpyMt19937Normal & rng) {
+    const std::vector<float> & style,
+    const std::vector<int64_t> & style_shape,
+    size_t samples) {
     const auto chunk_start = std::chrono::steady_clock::now();
-    auto timing_start = std::chrono::steady_clock::now();
-    const auto text_inputs = tokenizer.encode(text, options.language);
-    engine::debug::trace_log_scalar("supertonic.chunk.text_chars", static_cast<int64_t>(text.size()));
-    engine::debug::trace_log_scalar("supertonic.chunk.text_tokens", text_inputs.length);
-    engine::debug::timing_log_scalar("supertonic.chunk.encode_ms", engine::debug::elapsed_ms(timing_start));
-
-    std::vector<int32_t> ids;
-    ids.reserve(text_inputs.ids.size());
-    for (const int64_t id : text_inputs.ids) {
-        ids.push_back(static_cast<int32_t>(id));
-    }
-
-    timing_start = std::chrono::steady_clock::now();
-    auto duration = duration_model.run(ids, text_inputs.mask, text_inputs.length, style_dp, style_dp_shape);
-    engine::debug::timing_log_scalar("supertonic.chunk.duration_predictor_ms", engine::debug::elapsed_ms(timing_start));
-    if (duration.values.empty() || !(duration.values[0] > 0.0F)) {
-        throw std::runtime_error("Supertonic duration predictor returned invalid duration");
-    }
-    engine::debug::trace_log_scalar("supertonic.chunk.duration_raw_seconds", duration.values[0]);
-    duration.values[0] /= options.speaking_rate;
-    engine::debug::trace_log_scalar("supertonic.chunk.duration_seconds", duration.values[0]);
-
-    timing_start = std::chrono::steady_clock::now();
-    auto text_emb = text_model.run(ids, text_inputs.mask, text_inputs.length, style_ttl, style_ttl_shape);
+    auto timing_start = chunk_start;
+    auto text_emb = text_model.run(input.ids, input.mask, input.length, style, style_shape);
     engine::debug::timing_log_scalar("supertonic.chunk.text_encoder_ms", engine::debug::elapsed_ms(timing_start));
 
-    const auto & config = assets->config;
     const int64_t chunk_size = config.base_chunk_size * config.chunk_compress_factor;
-    const int64_t wav_length = static_cast<int64_t>(duration.values[0] * static_cast<float>(config.sample_rate));
+    const int64_t wav_length = static_cast<int64_t>(samples);
     const int64_t latent_length = (wav_length + chunk_size - 1) / chunk_size;
     const int64_t latent_channels = config.latent_dim * config.chunk_compress_factor;
+    NumpyMt19937Normal rng(options.seed);
     auto latent = random_normal(static_cast<size_t>(latent_channels * latent_length), rng);
     auto latent_mask = length_to_mask(latent_length);
 
@@ -2349,10 +2378,10 @@ SupertonicChunkOutput synthesize_supertonic_chunk(
         {1, latent_channels, latent_length},
         text_emb.values,
         text_emb.shape,
-        text_inputs.mask,
-        {1, 1, text_inputs.length},
-        style_ttl,
-        style_ttl_shape,
+        input.mask,
+        {1, 1, input.length},
+        style,
+        style_shape,
         latent_mask,
         options.num_inference_steps);
     latent = std::move(denoised.values);
@@ -2361,16 +2390,11 @@ SupertonicChunkOutput synthesize_supertonic_chunk(
     timing_start = std::chrono::steady_clock::now();
     auto wav = vocoder_model.run(make_latent_tensor({1, latent_channels, latent_length}, latent));
     engine::debug::timing_log_scalar("supertonic.chunk.vocoder_ms", engine::debug::elapsed_ms(timing_start));
-    SupertonicChunkOutput out;
-    out.audio.sample_rate = config.sample_rate;
-    out.audio.channels = 1;
-    out.audio.samples = std::move(wav.values);
-    out.duration_seconds = duration.values[0];
     engine::debug::trace_log_scalar("supertonic.chunk.latent_length", latent_length);
     engine::debug::trace_log_scalar("supertonic.chunk.wav_length", wav_length);
-    engine::debug::trace_log_scalar("supertonic.chunk.output_samples", static_cast<int64_t>(out.audio.samples.size()));
+    engine::debug::trace_log_scalar("supertonic.chunk.output_samples", static_cast<int64_t>(wav.values.size()));
     engine::debug::timing_log_scalar("supertonic.chunk.total_ms", engine::debug::elapsed_ms(chunk_start));
-    return out;
+    return {config.sample_rate, 1, std::move(wav.values)};
 }
 
 }  // namespace
@@ -2401,23 +2425,41 @@ struct SupertonicRuntime::State {
         std::shared_ptr<const SupertonicAssets> assets_in,
         core::BackendConfig backend_config,
         assets::TensorStorageType weight_storage_type,
-        std::size_t style_cache_slots)
+        std::size_t style_cache_slots,
+        SupertonicRuntimeMode mode)
         : assets(std::move(assets_in)),
           threads(std::max(1, backend_config.threads)),
           styles(style_cache_slots) {
         if (assets == nullptr) {
             throw std::runtime_error("Supertonic native runtime requires assets");
         }
-        backend_config.threads = threads;
-        backend.backend = core::init_backend(backend_config);
-        backend_type = core::backend_type(backend.backend);
-        weights = load_backend_weights(assets, backend.backend, backend_type, weight_storage_type);
+        const bool has_synthesis = mode != SupertonicRuntimeMode::DurationOnly;
+        const bool uses_cpu_duration = mode != SupertonicRuntimeMode::Standard;
+        if (has_synthesis) {
+            backend_config.threads = threads;
+            backend.backend = core::init_backend(backend_config);
+            backend_type = core::backend_type(backend.backend);
+            weights = load_backend_weights(
+                assets, backend.backend, backend_type, weight_storage_type, !uses_cpu_duration, true);
+        }
+        if (uses_cpu_duration) {
+            core::BackendConfig duration_config;
+            duration_config.type = core::BackendType::Cpu;
+            duration_config.threads = threads;
+            duration_backend.backend = core::init_backend(duration_config);
+            duration_weights = load_backend_weights(
+                assets, duration_backend.backend, core::BackendType::Cpu, weight_storage_type, true, false);
+        }
+        assets->weights->release_storage();
         duration_model = std::make_unique<SupertonicDurationPredictorRuntime>(
-            weights,
-            backend.backend,
-            backend_type,
+            uses_cpu_duration ? duration_weights : weights,
+            uses_cpu_duration ? duration_backend.backend : backend.backend,
+            uses_cpu_duration ? core::BackendType::Cpu : backend_type,
             kSupertonicDurationArenaBytes,
             threads);
+        if (!has_synthesis) {
+            return;
+        }
         text_model = std::make_unique<SupertonicTextEncoderRuntime>(
             weights,
             backend.backend,
@@ -2476,7 +2518,9 @@ struct SupertonicRuntime::State {
     int threads = 1;
     core::BackendType backend_type = core::BackendType::Cpu;
     BackendOwner backend;
+    BackendOwner duration_backend;
     std::shared_ptr<const SupertonicBackendWeights> weights;
+    std::shared_ptr<const SupertonicBackendWeights> duration_weights;
     std::unique_ptr<SupertonicDurationPredictorRuntime> duration_model;
     std::unique_ptr<SupertonicTextEncoderRuntime> text_model;
     std::unique_ptr<SupertonicVectorEstimatorRuntime> vector_model;
@@ -2489,8 +2533,9 @@ SupertonicRuntime::SupertonicRuntime(
     std::shared_ptr<const SupertonicAssets> assets,
     core::BackendConfig backend_config,
     assets::TensorStorageType weight_storage_type,
-    std::size_t style_cache_slots)
-    : state_(std::make_unique<State>(std::move(assets), backend_config, weight_storage_type, style_cache_slots)) {}
+    std::size_t style_cache_slots,
+    SupertonicRuntimeMode mode)
+    : state_(std::make_unique<State>(std::move(assets), backend_config, weight_storage_type, style_cache_slots, mode)) {}
 
 SupertonicRuntime::~SupertonicRuntime() = default;
 
@@ -2505,30 +2550,58 @@ runtime::AudioBuffer SupertonicRuntime::synthesize(
 
     engine::debug::trace_log_scalar("supertonic.text_chars", static_cast<int64_t>(text.size()));
     engine::debug::trace_log_scalar("supertonic.threads", state_->threads);
-    NumpyMt19937Normal rng(options.seed);
-    auto chunk_audio = synthesize_supertonic_chunk(
-        state_->assets,
-        *state_->duration_model,
+    const auto input = encode_chunk(tokenizer, text, options.language, false);
+    const auto samples = predict_chunk_samples(
+        *state_->duration_model, input, style.dp, style.dp_shape, options.speaking_rate, state_->assets->config.sample_rate);
+    auto out = synthesize_supertonic_chunk(
+        state_->assets->config,
         *state_->text_model,
         *state_->vector_model,
         *state_->vocoder_model,
-        tokenizer,
-        text,
+        input,
         options,
         style.ttl,
         style.ttl_shape,
-        style.dp,
-        style.dp_shape,
-        rng);
-    runtime::AudioBuffer out = std::move(chunk_audio.audio);
-    const size_t trim = std::min(
-        out.samples.size(),
-        static_cast<size_t>(chunk_audio.duration_seconds * static_cast<float>(out.sample_rate)));
-    out.samples.resize(trim);
+        samples);
+    out.samples.resize(std::min(out.samples.size(), samples));
     engine::debug::trace_log_scalar("supertonic.output_samples", static_cast<int64_t>(out.samples.size()));
     const double total_ms = engine::debug::elapsed_ms(total_start);
     engine::debug::timing_log_scalar("session.wall_ms", total_ms);
     return out;
+}
+
+SupertonicPassageResult SupertonicRuntime::run_passage(
+    const std::string & text,
+    const SupertonicGenerationOptions & options,
+    const SupertonicTextTokenizer & tokenizer,
+    std::optional<size_t> max_samples,
+    std::optional<size_t> expected_prompt_tokens) {
+    const auto input = encode_chunk(tokenizer, text, options.language, true);
+    const auto prompt_tokens = static_cast<size_t>(input.length);
+    if (expected_prompt_tokens.has_value() && prompt_tokens != *expected_prompt_tokens) {
+        throw std::invalid_argument("Supertonic passage token count differs from its admitted plan");
+    }
+    const auto & config = state_->assets->config;
+    const auto & style = state_->style(options.voice);
+    const size_t samples = predict_chunk_samples(
+        *state_->duration_model, input, style.dp, style.dp_shape, options.speaking_rate, config.sample_rate);
+    SupertonicPassageResult result{prompt_tokens, samples, std::nullopt};
+    const auto hard_cap = static_cast<size_t>(config.sample_rate) * kBoundedPassageSeconds;
+    if (!max_samples.has_value() || samples > std::min(*max_samples, hard_cap)) {
+        return result;
+    }
+    if (state_->text_model == nullptr) {
+        throw std::logic_error("Supertonic duration-only session cannot synthesize audio");
+    }
+    auto audio = synthesize_supertonic_chunk(
+        config, *state_->text_model, *state_->vector_model, *state_->vocoder_model,
+        input, options, style.ttl, style.ttl_shape, samples);
+    if (audio.samples.size() < samples) {
+        throw std::runtime_error("Supertonic vocoder did not produce the predicted PCM length");
+    }
+    audio.samples.resize(samples);
+    result.audio = std::move(audio);
+    return result;
 }
 
 }  // namespace engine::models::supertonic
