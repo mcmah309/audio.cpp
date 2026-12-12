@@ -64,8 +64,8 @@ AUDIOCPP_API uint32_t audiocpp_abi_version(void);
 /* audio.cpp's own build version, e.g. "0.2.1". Borrowed, static lifetime. */
 AUDIOCPP_API const char * audiocpp_build_version(void);
 
-/* Identifies the native tokenizer, GGUF reader and model sizing sources across
- * CPU/GPU builds. The returned SHA-256 string has static lifetime. */
+/* Native planning contract shared by CPU and GPU builds.
+ * The returned decimal version string has static lifetime. */
 AUDIOCPP_API const char * audiocpp_planning_revision(void);
 
 /* Nonzero for a CPU-only library with its ggml CPU backend linked in. */

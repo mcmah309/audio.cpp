@@ -79,7 +79,9 @@ path test asserts it.
 ABI 0.4 exposes `audiocpp_gguf_extents` to locate the tensor-data boundary and
 verify the model family before exporting a planning header. The CPU inspectors
 can open a file ending exactly at that boundary. `audiocpp_planning_revision`
-identifies the shared source implementation across CPU and GPU builds.
+returns the native planning contract version shared by CPU and GPU builds.
+Increment it when tokenizer, GGUF interpretation or sizing changes make
+previously prepared work incompatible.
 `audiocpp_standalone_cpu_runtime` identifies CPU builds with their ggml
 backend linked into the C library.
 

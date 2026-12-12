@@ -381,7 +381,8 @@ const char * audiocpp_last_error(void) {
 }
 
 const char * audiocpp_planning_revision(void) {
-    return AUDIOCPP_PLANNING_REVISION;
+    // Increment for incompatible tokenizer, model sizing or planning changes.
+    return "1";
 }
 
 int audiocpp_standalone_cpu_runtime(void) {
