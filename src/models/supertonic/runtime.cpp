@@ -4,6 +4,7 @@
 #include "engine/framework/core/backend.h"
 #include "engine/framework/core/backend_weight_store.h"
 #include "engine/framework/core/deferred_tensor_writer.h"
+#include "engine/framework/core/graph_workspace.h"
 #include "engine/framework/core/module.h"
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/io/json.h"
@@ -54,11 +55,6 @@ struct SupertonicTensorOutput {
     std::vector<int64_t> shape;
 };
 
-struct SupertonicLatentTensor {
-    std::vector<int64_t> shape;
-    std::vector<float> f32;
-};
-
 struct SupertonicChunkInput {
     std::vector<int32_t> ids;
     std::vector<float> mask;
@@ -70,6 +66,9 @@ constexpr size_t kSupertonicTextArenaBytes = 1024ull * 1024ull * 1024ull;
 constexpr size_t kSupertonicVectorArenaBytes = 32ull * 1024ull * 1024ull;
 constexpr size_t kSupertonicVocoderArenaBytes = 2048ull * 1024ull * 1024ull;
 constexpr size_t kSupertonicIoArenaBytes = 64ull * 1024ull * 1024ull;
+// Sequence lengths change tensor extents, not the node count. The largest
+// single-step graph uses fewer than 3,000 nodes, including layout conversions.
+constexpr size_t kSupertonicGraphNodes = 8192;
 constexpr int kSupertonicVectorStepsPerGraph = 1;
 constexpr size_t kSupertonicSmallGraphCacheSlots = 4;
 constexpr size_t kSupertonicLargeGraphCacheSlots = 2;
@@ -368,6 +367,9 @@ std::shared_ptr<const SupertonicBackendWeights> load_backend_weights(
             } else {
                 tensor = weights->store->load_tensor(*assets->weights, name, tensor_storage_type, metadata.shape);
             }
+            // GGML assigns missing leaf names during graph construction. Set
+            // them before concurrent passage sessions can see these weights.
+            ggml_set_name(tensor.tensor, name.c_str());
             weights->tensors.emplace(name, tensor);
             continue;
         }
@@ -393,15 +395,7 @@ core::TensorValue broadcast_to(core::ModuleBuildContext & ctx, core::TensorValue
         return input;
     }
     if (input.shape.num_elements() == 1) {
-        if (input.shape.rank == 1) {
-            input = core::wrap_tensor(ggml_cont_1d(ctx.ggml, input.tensor, input.tensor->ne[0]), input.shape, input.type);
-        } else if (input.shape.rank == 2) {
-            input = core::wrap_tensor(ggml_cont_2d(ctx.ggml, input.tensor, input.tensor->ne[0], input.tensor->ne[1]), input.shape, input.type);
-        } else if (input.shape.rank == 3) {
-            input = core::wrap_tensor(ggml_cont_3d(ctx.ggml, input.tensor, input.tensor->ne[0], input.tensor->ne[1], input.tensor->ne[2]), input.shape, input.type);
-        } else {
-            input = core::wrap_tensor(ggml_cont_4d(ctx.ggml, input.tensor, input.tensor->ne[0], input.tensor->ne[1], input.tensor->ne[2], input.tensor->ne[3]), input.shape, input.type);
-        }
+        input = core::ensure_backend_addressable_layout(ctx, input);
         std::vector<int64_t> dims(target.rank, 1);
         auto reshaped = core::reshape_tensor(ctx, input, shape_from_vector(dims));
         return modules::RepeatModule({target}).build(ctx, reshaped);
@@ -420,14 +414,9 @@ core::TensorValue broadcast_to(core::ModuleBuildContext & ctx, core::TensorValue
     if (!compatible) {
         throw std::runtime_error("Supertonic broadcast shape mismatch");
     }
-    if (input.shape.rank == 1) {
-        input = core::wrap_tensor(ggml_cont_1d(ctx.ggml, input.tensor, input.tensor->ne[0]), input.shape, input.type);
-    } else if (input.shape.rank == 2) {
-        input = core::wrap_tensor(ggml_cont_2d(ctx.ggml, input.tensor, input.tensor->ne[0], input.tensor->ne[1]), input.shape, input.type);
-    } else if (input.shape.rank == 3) {
-        input = core::wrap_tensor(ggml_cont_3d(ctx.ggml, input.tensor, input.tensor->ne[0], input.tensor->ne[1], input.tensor->ne[2]), input.shape, input.type);
-    } else {
-        input = core::wrap_tensor(ggml_cont_4d(ctx.ggml, input.tensor, input.tensor->ne[0], input.tensor->ne[1], input.tensor->ne[2], input.tensor->ne[3]), input.shape, input.type);
+    // CUDA repeat can read the strided edge slices used for time padding.
+    if (!core::uses_ggml_cuda_or_hip_backend(ctx.backend_type) || input.tensor->nb[0] != ggml_type_size(input.type)) {
+        input = core::ensure_backend_addressable_layout(ctx, input);
     }
     return modules::RepeatModule({target}).build(ctx, input);
 }
@@ -567,8 +556,7 @@ core::TensorValue vocoder_block(
         weights.pw2_weight.shape.dims[0],
         true,
     }).build(ctx, x, {weights.pw2_weight, weights.pw2_bias});
-    const auto gamma = broadcast_to(ctx, weights.gamma, x.shape);
-    x = core::wrap_tensor(ggml_mul(ctx.ggml, x.tensor, gamma.tensor), x.shape, GGML_TYPE_F32);
+    x = core::wrap_tensor(ggml_mul(ctx.ggml, x.tensor, weights.gamma.tensor), x.shape, GGML_TYPE_F32);
     return modules::ResidualAddModule{}.build(ctx, input, x);
 }
 
@@ -592,11 +580,11 @@ public:
         }
     }
 
-    SupertonicTensorOutput run(const SupertonicLatentTensor & latent) {
+    SupertonicTensorOutput run(const core::TensorValue & latent) {
         const auto total_start = std::chrono::steady_clock::now();
-        CachedGraph & graph = graph_for(latent.shape);
+        CachedGraph & graph = graph_for(shape_to_vector(latent.shape));
         auto timing_start = std::chrono::steady_clock::now();
-        upload(graph, latent);
+        ggml_backend_tensor_copy_async(backend_, backend_, latent.tensor, graph.input);
         engine::debug::timing_log_scalar(
             "supertonic.vocoder.input_upload_ms",
             engine::debug::elapsed_ms(timing_start));
@@ -604,7 +592,6 @@ public:
         timing_start = std::chrono::steady_clock::now();
         core::set_backend_threads(backend_, threads_);
         const ggml_status status = core::compute_backend_graph(backend_, graph.graph, nullptr, "supertonic.vocoder");
-        ggml_backend_synchronize(backend_);
         if (status != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("Supertonic vocoder GGML model graph compute failed");
         }
@@ -614,7 +601,7 @@ public:
 
         timing_start = std::chrono::steady_clock::now();
         SupertonicTensorOutput result;
-        result.shape = {latent.shape.at(0), latent.shape.at(2) * config_.chunk_compress_factor * config_.base_chunk_size};
+        result.shape = {latent.shape.dims[0], latent.shape.dims[2] * config_.chunk_compress_factor * config_.base_chunk_size};
         const auto full_output = core::read_tensor_f32(graph.output);
         result.values = slice_padded_values(full_output, shape_to_vector(graph.output_shape), result.shape);
         engine::debug::timing_log_scalar(
@@ -643,7 +630,6 @@ private:
         ggml_backend_buffer_t io_buffer = nullptr;
         ggml_gallocr_t gallocr = nullptr;
         ggml_backend_t backend = nullptr;
-        std::vector<int64_t> input_shape;
         core::TensorShape output_shape = {};
         ggml_tensor * input = nullptr;
         ggml_tensor * output = nullptr;
@@ -660,7 +646,6 @@ private:
     CachedGraph & prepare(const std::vector<int64_t> & input_shape) {
         const auto build_start = std::chrono::steady_clock::now();
         auto prepared = std::make_unique<CachedGraph>();
-        prepared->input_shape = input_shape;
         prepared->backend = backend_;
         ggml_init_params params{arena_bytes_, nullptr, true};
         ggml_init_params io_params{kSupertonicIoArenaBytes, nullptr, true};
@@ -680,7 +665,7 @@ private:
         prepared->output = output.tensor;
         prepared->output_shape = output.shape;
         ggml_set_output(prepared->output);
-        prepared->graph = ggml_new_graph_custom(ctx.ggml, 65536, false);
+        prepared->graph = ggml_new_graph_custom(ctx.ggml, kSupertonicGraphNodes, false);
         ggml_build_forward_expand(prepared->graph, prepared->output);
         prepared->io_buffer = ggml_backend_alloc_ctx_tensors(prepared->io_ggml.get(), backend_);
         if (prepared->io_buffer == nullptr) {
@@ -765,10 +750,6 @@ private:
             core::TensorShape::from_dims({batch, frames * config_.base_chunk_size}));
     }
 
-    void upload(CachedGraph & graph, const SupertonicLatentTensor & latent) {
-        upload_f32_tensor(graph.input, graph.input_shape, latent.shape, latent.f32, "vocoder.latent");
-    }
-
     SupertonicVocoderWeights weights_;
     ggml_backend_t backend_ = nullptr;
     core::BackendType backend_type_ = core::BackendType::Cpu;
@@ -784,12 +765,14 @@ public:
         core::ModuleBuildContext & ctx,
         core::ModuleBuildContext & tensor_ctx,
         const SupertonicBackendWeights & weights,
-        core::DeferredTensorWriter & tensor_writer)
+        core::DeferredTensorWriter & tensor_writer,
+        ggml_cgraph * conditioning = nullptr)
         : ctx_(ctx),
           tensor_ctx_(tensor_ctx),
           weights_(weights),
           tensor_writer_(tensor_writer),
-          ggml_(ctx.ggml) {}
+          ggml_(ctx.ggml),
+          conditioning_(conditioning) {}
 
     core::TensorValue duration_predictor(
         const core::TensorValue & text_ids,
@@ -1002,36 +985,45 @@ private:
         return tensor_writer_.make_f32_tensor(tensor_ctx_, core::TensorShape::from_dims({1}), std::vector<float>{value});
     }
 
+    // GGML broadcasts the right operand directly. Only the left operand
+    // needs the full result shape.
     core::TensorValue add(const core::TensorValue & lhs, const core::TensorValue & rhs) {
         const auto shape = binary_broadcast_shape(lhs.shape, rhs.shape);
         auto a = broadcast_to(ctx_, lhs, shape);
-        auto b = broadcast_to(ctx_, rhs, shape);
-        return modules::AddModule().build(ctx_, a, b);
+        return modules::AddModule(false, true).build(ctx_, a, rhs);
     }
 
     core::TensorValue mul(const core::TensorValue & lhs, const core::TensorValue & rhs) {
         const auto shape = binary_broadcast_shape(lhs.shape, rhs.shape);
         auto a = broadcast_to(ctx_, lhs, shape);
-        auto b = broadcast_to(ctx_, rhs, shape);
-        return modules::MulModule().build(ctx_, a, b);
+        return modules::MulModule(true).build(ctx_, a, rhs);
     }
 
     core::TensorValue div(const core::TensorValue & lhs, const core::TensorValue & rhs) {
         const auto shape = binary_broadcast_shape(lhs.shape, rhs.shape);
         auto a = broadcast_to(ctx_, lhs, shape);
-        auto b = broadcast_to(ctx_, rhs, shape);
-        return core::wrap_tensor(ggml_div(ggml_, a.tensor, b.tensor), shape, GGML_TYPE_F32);
+        return core::wrap_tensor(ggml_div(ggml_, a.tensor, rhs.tensor), shape, GGML_TYPE_F32);
     }
 
     core::TensorValue sub(const core::TensorValue & lhs, const core::TensorValue & rhs) {
         const auto shape = binary_broadcast_shape(lhs.shape, rhs.shape);
         auto a = broadcast_to(ctx_, lhs, shape);
-        auto b = broadcast_to(ctx_, rhs, shape);
-        return core::wrap_tensor(ggml_sub(ggml_, a.tensor, b.tensor), shape, GGML_TYPE_F32);
+        return core::wrap_tensor(ggml_sub(ggml_, a.tensor, rhs.tensor), shape, GGML_TYPE_F32);
     }
 
     core::TensorValue gelu(const core::TensorValue & value) {
         return modules::GeluModule({modules::GeluApproximation::ExactErf}).build(ctx_, value);
+    }
+
+    // Only the denoiser has a separate conditioning graph. Its attention
+    // inputs are refreshed for each passage and reused by every denoise step.
+    core::TensorValue cache_conditioning(const core::TensorValue & value) {
+        if (conditioning_ == nullptr) {
+            return value;
+        }
+        auto cached = core::make_tensor(tensor_ctx_, value.type, value.shape);
+        ggml_build_forward_expand(conditioning_, ggml_cpy(ggml_, value.tensor, cached.tensor));
+        return cached;
     }
 
     core::TensorValue text_cross_attention(
@@ -1089,6 +1081,8 @@ private:
         if (tanh_key) {
             k = core::wrap_tensor(ggml_tanh(ggml_, core::ensure_backend_addressable_layout(ctx_, k).tensor), k.shape, GGML_TYPE_F32);
         }
+        k = cache_conditioning(k);
+        v = cache_conditioning(v);
         const auto k_t = modules::TransposeModule({{0, 1, 3, 2}, 4}).build(ctx_, k);
         auto scores = modules::MatMulModule().build(ctx_, q, k_t);
         scores = core::wrap_tensor(
@@ -1105,14 +1099,15 @@ private:
                 ggml_scale_bias(ggml_, key_mask->tensor, 1.0e30F, -1.0e30F),
                 key_mask->shape,
                 GGML_TYPE_F32);
-            scores = add(scores, broadcast_to(ctx_, score_mask, scores.shape));
+            scores = add(scores, cache_conditioning(score_mask));
+            key_mask = cache_conditioning(*key_mask);
         }
         auto attn = core::wrap_tensor(
             ggml_soft_max(ggml_, core::ensure_backend_addressable_layout(ctx_, scores).tensor),
             scores.shape,
             GGML_TYPE_F32);
         if (key_mask.has_value()) {
-            attn = mul(attn, broadcast_to(ctx_, *key_mask, attn.shape));
+            attn = mul(attn, *key_mask);
         }
         auto context = modules::MatMulModule().build(ctx_, attn, v);
         context = modules::TransposeModule({{1, 0, 2, 3}, 4}).build(ctx_, context);
@@ -1635,6 +1630,7 @@ private:
     const SupertonicBackendWeights & weights_;
     core::DeferredTensorWriter & tensor_writer_;
     ggml_context * ggml_ = nullptr;
+    ggml_cgraph * conditioning_ = nullptr;
     std::unordered_map<int64_t, core::TensorValue> rotary_positions_;
     std::unordered_map<int64_t, core::TensorValue> relative_position_masks_;
     std::optional<core::TensorValue> time_frequency_;
@@ -1677,7 +1673,6 @@ public:
         timing_start = std::chrono::steady_clock::now();
         core::set_backend_threads(backend_, threads_);
         const ggml_status status = core::compute_backend_graph(backend_, graph.graph, nullptr, "supertonic.duration_predictor");
-        ggml_backend_synchronize(backend_);
         if (status != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("Supertonic duration predictor compute failed");
         }
@@ -1780,7 +1775,7 @@ private:
         graph->output = output.tensor;
         graph->output_shape = output.shape;
         ggml_set_output(graph->output);
-        graph->graph = ggml_new_graph_custom(ctx.ggml, 65536, false);
+        graph->graph = ggml_new_graph_custom(ctx.ggml, kSupertonicGraphNodes, false);
         ggml_build_forward_expand(graph->graph, graph->output);
         graph->io_buffer = ggml_backend_alloc_ctx_tensors(graph->io_ggml.get(), backend_);
         if (graph->io_buffer == nullptr) {
@@ -1828,7 +1823,8 @@ public:
         }
     }
 
-    SupertonicTensorOutput run(
+    // The exact-shape graph owns its output until the next encoder call.
+    core::TensorValue run(
         const std::vector<int32_t> & text_ids,
         const std::vector<float> & text_mask,
         int64_t text_length,
@@ -1847,20 +1843,13 @@ public:
         timing_start = std::chrono::steady_clock::now();
         core::set_backend_threads(backend_, threads_);
         const ggml_status status = core::compute_backend_graph(backend_, graph.graph, nullptr, "supertonic.text_encoder");
-        ggml_backend_synchronize(backend_);
         if (status != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("Supertonic text encoder compute failed");
         }
         engine::debug::timing_log_scalar("supertonic.model.text_encoder.graph.compute_ms", engine::debug::elapsed_ms(timing_start));
 
-        timing_start = std::chrono::steady_clock::now();
-        const auto full_output = core::read_tensor_f32(graph.output);
-        SupertonicTensorOutput out;
-        out.shape = {graph.output_shape.dims[0], graph.output_shape.dims[1], text_length};
-        out.values = slice_padded_values(full_output, shape_to_vector(graph.output_shape), out.shape);
-        engine::debug::timing_log_scalar("supertonic.model.text_encoder.output_read_ms", engine::debug::elapsed_ms(timing_start));
         engine::debug::timing_log_scalar("supertonic.model.text_encoder.total_ms", engine::debug::elapsed_ms(total_start));
-        return out;
+        return core::wrap_tensor(graph.output, graph.output_shape, GGML_TYPE_F32);
     }
 
 private:
@@ -1951,7 +1940,7 @@ private:
         graph->output = output.tensor;
         graph->output_shape = output.shape;
         ggml_set_output(graph->output);
-        graph->graph = ggml_new_graph_custom(ctx.ggml, 65536, false);
+        graph->graph = ggml_new_graph_custom(ctx.ggml, kSupertonicGraphNodes, false);
         ggml_build_forward_expand(graph->graph, graph->output);
         graph->io_buffer = ggml_backend_alloc_ctx_tensors(graph->io_ggml.get(), backend_);
         if (graph->io_buffer == nullptr) {
@@ -1999,11 +1988,11 @@ public:
         }
     }
 
-    SupertonicTensorOutput run_denoising(
+    // The vocoder consumes this graph-owned tensor before the next passage.
+    core::TensorValue run_denoising(
         const std::vector<float> & noisy_latent,
         const std::vector<int64_t> & latent_shape,
-        const std::vector<float> & text_embedding,
-        const std::vector<int64_t> & text_shape,
+        const core::TensorValue & text_embedding,
         const std::vector<float> & text_mask,
         const std::vector<int64_t> & text_mask_shape,
         const std::vector<float> & style_ttl,
@@ -2017,14 +2006,13 @@ public:
         const auto total_start = std::chrono::steady_clock::now();
         CachedGraph & graph = graph_for(
             latent_shape,
-            text_shape,
+            shape_to_vector(text_embedding.shape),
             text_mask_shape,
             style_shape,
             mask_shape,
             kSupertonicVectorStepsPerGraph);
         auto timing_start = std::chrono::steady_clock::now();
         upload_f32_tensor(graph.noisy_latent, graph.latent_shape, latent_shape, noisy_latent, "vector_estimator.noisy_latent");
-        upload_f32_tensor(graph.text_embedding, graph.text_shape, text_shape, text_embedding, "vector_estimator.text_embedding");
         upload_f32_tensor(graph.text_mask, graph.text_mask_shape, text_mask_shape, text_mask, "vector_estimator.text_mask");
         upload_f32_tensor(graph.style_ttl, graph.style_shape, style_shape, style_ttl, "vector_estimator.style_ttl");
         upload_f32_tensor(graph.latent_mask, graph.mask_shape, mask_shape, latent_mask, "vector_estimator.latent_mask");
@@ -2037,40 +2025,42 @@ public:
 
         timing_start = std::chrono::steady_clock::now();
         core::set_backend_threads(backend_, threads_);
-        for (int step = 0; step < total_steps; ++step) {
-            const float start_step_value = static_cast<float>(step);
-            core::write_tensor_f32(
-                core::wrap_tensor(graph.start_step, core::TensorShape::from_dims({1}), GGML_TYPE_F32),
-                &start_step_value,
-                1);
-            const ggml_status status = core::compute_backend_graph(backend_, graph.graph, nullptr, "supertonic.vector_estimator");
+        // Keep the host scalars alive until all ordered uploads, graph runs
+        // and latent copies have completed, including on a failed submission.
+        std::vector<float> step_values(total_steps);
+        std::iota(step_values.begin(), step_values.end(), 0);
+        try {
+            ggml_backend_tensor_copy_async(backend_, backend_, text_embedding.tensor, graph.text_embedding);
+            if (ggml_backend_graph_compute_async(backend_, graph.conditioning) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("Supertonic vector conditioning failed");
+            }
+            for (int step = 0; step < total_steps; ++step) {
+                ggml_backend_tensor_set_async(backend_, graph.start_step, &step_values[step], 0, sizeof(float));
+                if (ggml_backend_graph_compute_async(backend_, graph.graph) != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error("Supertonic vector estimator compute failed");
+                }
+                if (step + 1 < total_steps) {
+                    ggml_backend_tensor_copy_async(backend_, backend_, graph.output, graph.noisy_latent);
+                }
+            }
+        } catch (...) {
             ggml_backend_synchronize(backend_);
-            if (status != GGML_STATUS_SUCCESS) {
-                throw std::runtime_error("Supertonic vector estimator compute failed");
-            }
-            if (step + 1 < total_steps) {
-                ggml_backend_tensor_copy(graph.output, graph.noisy_latent);
-            }
+            throw;
         }
+        ggml_backend_synchronize(backend_);
         engine::debug::timing_log_scalar("supertonic.model.vector_estimator.graph.compute_ms", engine::debug::elapsed_ms(timing_start));
 
-        timing_start = std::chrono::steady_clock::now();
-        const auto full_output = core::read_tensor_f32(graph.output);
-        SupertonicTensorOutput out;
-        out.shape = latent_shape;
-        out.values = slice_padded_values(full_output, shape_to_vector(graph.output_shape), out.shape);
-        engine::debug::timing_log_scalar("supertonic.model.vector_estimator.output_read_ms", engine::debug::elapsed_ms(timing_start));
         engine::debug::timing_log_scalar("supertonic.model.vector_estimator.total_ms", engine::debug::elapsed_ms(total_start));
-        return out;
+        return core::wrap_tensor(graph.output, graph.output_shape, GGML_TYPE_F32);
     }
 
 private:
     struct CachedGraph {
+        explicit CachedGraph(ggml_backend_t backend) : backend(backend), workspace(backend) {}
+
         ~CachedGraph() {
             core::release_backend_graph_resources(backend, graph, true);
-            if (gallocr != nullptr) {
-                ggml_gallocr_free(gallocr);
-            }
+            core::release_backend_graph_resources(backend, conditioning, true);
             if (io_buffer != nullptr) {
                 ggml_backend_buffer_free(io_buffer);
             }
@@ -2079,13 +2069,10 @@ private:
         std::unique_ptr<ggml_context, GgmlContextDeleter> io_ggml;
         std::unique_ptr<ggml_context, GgmlContextDeleter> ggml;
         ggml_backend_buffer_t io_buffer = nullptr;
-        ggml_gallocr_t gallocr = nullptr;
         std::vector<int64_t> latent_shape;
-        std::vector<int64_t> text_shape;
         std::vector<int64_t> text_mask_shape;
         std::vector<int64_t> style_shape;
         std::vector<int64_t> mask_shape;
-        int step_count = 0;
         core::TensorShape output_shape = {};
         ggml_tensor * noisy_latent = nullptr;
         ggml_tensor * text_embedding = nullptr;
@@ -2096,8 +2083,9 @@ private:
         ggml_tensor * total_step = nullptr;
         ggml_tensor * output = nullptr;
         ggml_cgraph * graph = nullptr;
-        ggml_backend_t backend = nullptr;
-        int threads = 1;
+        ggml_cgraph * conditioning = nullptr;
+        ggml_backend_t backend;
+        core::GraphWorkspace workspace;
     };
 
     std::vector<int64_t> cache_key(
@@ -2148,15 +2136,11 @@ private:
         int step_count) {
         const auto build_start = std::chrono::steady_clock::now();
         core::DeferredTensorWriter tensor_writer;
-        auto graph = std::make_unique<CachedGraph>();
+        auto graph = std::make_unique<CachedGraph>(backend_);
         graph->latent_shape = latent_shape;
-        graph->text_shape = text_shape;
         graph->text_mask_shape = text_mask_shape;
         graph->style_shape = style_shape;
         graph->mask_shape = mask_shape;
-        graph->step_count = step_count;
-        graph->backend = backend_;
-        graph->threads = threads_;
         ggml_init_params params{arena_bytes_, nullptr, true};
         ggml_init_params io_params{kSupertonicIoArenaBytes, nullptr, true};
         graph->io_ggml.reset(ggml_init(io_params));
@@ -2180,7 +2164,8 @@ private:
         ggml_set_input(mask_tensor.tensor);
         ggml_set_input(start_step_tensor.tensor);
         ggml_set_input(total_step_tensor.tensor);
-        SupertonicNetwork network(ctx, io_ctx, *weights_, tensor_writer);
+        graph->conditioning = ggml_new_graph_custom(ctx.ggml, kSupertonicGraphNodes, false);
+        SupertonicNetwork network(ctx, io_ctx, *weights_, tensor_writer, graph->conditioning);
         auto output = network.vector_estimator_steps(
             latent_tensor,
             text_tensor,
@@ -2201,18 +2186,21 @@ private:
         graph->output = output.tensor;
         graph->output_shape = output.shape;
         ggml_set_output(graph->output);
-        graph->graph = ggml_new_graph_custom(ctx.ggml, 262144, false);
+        graph->graph = ggml_new_graph_custom(ctx.ggml, kSupertonicGraphNodes, false);
         ggml_build_forward_expand(graph->graph, graph->output);
         graph->io_buffer = ggml_backend_alloc_ctx_tensors(graph->io_ggml.get(), backend_);
         if (graph->io_buffer == nullptr) {
             throw std::runtime_error("failed to allocate Supertonic vector estimator IO buffer");
         }
-        graph->gallocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
-        if (graph->gallocr == nullptr ||
-            !ggml_gallocr_reserve(graph->gallocr, graph->graph) ||
-            !ggml_gallocr_alloc_graph(graph->gallocr, graph->graph)) {
-            throw std::runtime_error("failed to allocate Supertonic vector estimator backend graph buffer");
-        }
+        // Both graphs run on the same backend in submission order. Only
+        // their IO tensors must survive between invocations.
+        graph->workspace.add(graph->conditioning);
+        graph->workspace.add(graph->graph);
+        graph->workspace.prepare();
+#ifndef NDEBUG
+        core::validate_backend_graph_supported(backend_, graph->conditioning, "supertonic.vector_conditioning");
+        core::validate_backend_graph_supported(backend_, graph->graph, "supertonic.vector_estimator");
+#endif
         tensor_writer.flush();
         graphs_.put(key, std::move(graph));
         engine::debug::timing_log_scalar("supertonic.model.vector_estimator.prepare_ms", engine::debug::elapsed_ms(build_start));
@@ -2230,14 +2218,6 @@ private:
     int threads_ = 1;
     runtime::CacheSlots<std::vector<int64_t>, std::unique_ptr<CachedGraph>> graphs_{kSupertonicLargeGraphCacheSlots};
 };
-
-
-SupertonicLatentTensor make_latent_tensor(const std::vector<int64_t> & shape, std::vector<float> data) {
-    SupertonicLatentTensor input;
-    input.shape = shape;
-    input.f32 = std::move(data);
-    return input;
-}
 
 std::vector<float> load_style(const std::filesystem::path & path, const std::string & key, std::vector<int64_t> & shape_out) {
     const auto root = json::parse_file(path);
@@ -2361,7 +2341,7 @@ runtime::AudioBuffer synthesize_supertonic_chunk(
     size_t samples) {
     const auto chunk_start = std::chrono::steady_clock::now();
     auto timing_start = chunk_start;
-    auto text_emb = text_model.run(input.ids, input.mask, input.length, style, style_shape);
+    const auto text_emb = text_model.run(input.ids, input.mask, input.length, style, style_shape);
     engine::debug::timing_log_scalar("supertonic.chunk.text_encoder_ms", engine::debug::elapsed_ms(timing_start));
 
     const int64_t chunk_size = config.base_chunk_size * config.chunk_compress_factor;
@@ -2373,22 +2353,20 @@ runtime::AudioBuffer synthesize_supertonic_chunk(
     auto latent_mask = length_to_mask(latent_length);
 
     timing_start = std::chrono::steady_clock::now();
-    auto denoised = vector_model.run_denoising(
+    const auto denoised = vector_model.run_denoising(
         latent,
         {1, latent_channels, latent_length},
-        text_emb.values,
-        text_emb.shape,
+        text_emb,
         input.mask,
         {1, 1, input.length},
         style,
         style_shape,
         latent_mask,
         options.num_inference_steps);
-    latent = std::move(denoised.values);
     engine::debug::timing_log_scalar("supertonic.chunk.vector_total_ms", engine::debug::elapsed_ms(timing_start));
 
     timing_start = std::chrono::steady_clock::now();
-    auto wav = vocoder_model.run(make_latent_tensor({1, latent_channels, latent_length}, latent));
+    auto wav = vocoder_model.run(denoised);
     engine::debug::timing_log_scalar("supertonic.chunk.vocoder_ms", engine::debug::elapsed_ms(timing_start));
     engine::debug::trace_log_scalar("supertonic.chunk.latent_length", latent_length);
     engine::debug::trace_log_scalar("supertonic.chunk.wav_length", wav_length);
@@ -2439,8 +2417,18 @@ struct SupertonicRuntime::State {
             backend_config.threads = threads;
             backend.backend = core::init_backend(backend_config);
             backend_type = core::backend_type(backend.backend);
-            weights = load_backend_weights(
-                assets, backend.backend, backend_type, weight_storage_type, !uses_cpu_duration, true);
+            const auto load = [&] {
+                return load_backend_weights(
+                    assets, backend.backend, backend_type, weight_storage_type, !uses_cpu_duration, true);
+            };
+            if (mode == SupertonicRuntimeMode::BoundedPassage && backend_type == core::BackendType::Cuda) {
+                // Each session keeps its own stream, activation buffers and graph caches.
+                const auto key = std::string("synthesis:") + ggml_backend_name(backend.backend) + ":" +
+                    std::to_string(static_cast<int>(weight_storage_type));
+                weights = assets->passage_weights.get_or_load_shared<SupertonicBackendWeights>(key, load);
+            } else {
+                weights = load();
+            }
         }
         if (uses_cpu_duration) {
             core::BackendConfig duration_config;

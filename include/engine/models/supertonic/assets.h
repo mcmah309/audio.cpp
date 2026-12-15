@@ -2,6 +2,7 @@
 
 #include "engine/framework/assets/resource_bundle.h"
 #include "engine/framework/assets/tensor_source.h"
+#include "engine/framework/core/shared_weight_cache.h"
 
 #include <filesystem>
 #include <memory>
@@ -21,6 +22,7 @@ struct SupertonicAssets {
     assets::ResourceBundle resources;
     SupertonicConfig config;
     std::shared_ptr<const assets::TensorSource> weights;
+    core::SharedWeightCache passage_weights;
     std::unordered_map<uint32_t, int64_t> unicode_indexer;
 };
 
